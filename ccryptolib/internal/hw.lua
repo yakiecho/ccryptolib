@@ -7,22 +7,34 @@ local peripheralType = nil
 local peripheralSeed = nil
 local lastCheck = -PERIPHERAL_CHECK_INTERVAL
 
+local function clearPeripheral()
+    peripheralName = nil
+    peripheralType = nil
+    peripheralSeed = nil
+end
+
 local function isClassicPeripherals(name)
-    local methods = peripheral.getMethods(name)
-    if type(methods) ~= "table" then return false end
-    local kMethods = {}
-    for _, method in ipairs(methods) do
-        kMethods[method] = true
+    if type(peripheral) ~= "table" or type(peripheral.getMethods) ~= "function" then
+        return false
     end
-    if not kMethods.computeSharedSecret then return false end
-    if not kMethods.deriveEcdhPublicKey then return false end
-    if not kMethods.derivePublicKey then return false end
-    if not kMethods.randomBytes then return false end
-    if not kMethods.sha256 then return false end
-    if not kMethods.sha512 then return false end
-    if not kMethods.sign then return false end
-    if not kMethods.verify then return false end
-    return true
+
+    local ok, methods = pcall(peripheral.getMethods, name)
+    if not ok or type(methods) ~= "table" then return false end
+
+    local available = {}
+    for _, method in ipairs(methods) do
+        available[method] = true
+    end
+
+    return available.computeSharedSecret
+        and available.deriveEcdhPublicKey
+        and available.derivePublicKey
+        and available.randomBytes
+        and available.sha256
+        and available.sha512
+        and available.sign
+        and available.verify
+        or false
 end
 
 local function findPeripheral()
@@ -30,41 +42,55 @@ local function findPeripheral()
     if os.clock() - lastCheck < PERIPHERAL_CHECK_INTERVAL then return end
     lastCheck = os.clock()
 
-    if not peripheral then
+    if type(peripheral) ~= "table"
+        or type(peripheral.find) ~= "function"
+        or type(peripheral.call) ~= "function" then
         config.usePeripherals(false)
         return
     end
 
-    local found = peripheral.find("cryptographic_accelerator", isClassicPeripherals)
-    if found then
-        peripheralName = peripheral.getName(found)
-        peripheralType = "cryptographic_accelerator"
-        local ok, seed = pcall(peripheral.call, peripheralName, "randomBytes", 32)
-        if ok then peripheralSeed = seed end
+    local ok, found = pcall(
+        peripheral.find, "cryptographic_accelerator", isClassicPeripherals
+    )
+    if not ok or not found then return end
+
+    local nameOk, name = pcall(peripheral.getName, found)
+    if not nameOk or type(name) ~= "string" then return end
+
+    peripheralName = name
+    peripheralType = "cryptographic_accelerator"
+
+    local seedOk, seed = pcall(peripheral.call, peripheralName, "randomBytes", 32)
+    if seedOk and type(seed) == "string" and #seed == 32 then
+        peripheralSeed = seed
     end
 end
 
 local function takeSeed()
     if not config.usePeripherals() then return end
     findPeripheral()
-    local out = peripheralSeed
+
+    local seed = peripheralSeed
     peripheralSeed = nil
-    return out
+    if type(seed) == "string" and #seed == 32 then return seed end
 end
 
 local function checkedCall(method, ...)
     if not config.usePeripherals() then return false end
     findPeripheral()
     if not peripheralName then return false end
-    if peripheral.hasType(peripheralName, peripheralType) then
-        local ok, out = pcall(peripheral.call, peripheralName, method, ...)
-        if not ok or out == nil then return false end
-        return true, out
-    else
-        peripheralName = nil
-        peripheralType = nil
+
+    local typeOk, present = pcall(
+        peripheral.hasType, peripheralName, peripheralType
+    )
+    if not typeOk or not present then
+        clearPeripheral()
         return false
     end
+
+    local ok, out = pcall(peripheral.call, peripheralName, method, ...)
+    if not ok or out == nil then return false end
+    return true, out
 end
 
 local function x25519Exchange(sk, pk)
@@ -80,7 +106,11 @@ local function ed25519PublicKey(sk)
 end
 
 local function random(length)
-    return checkedCall("randomBytes", length)
+    local ok, out = checkedCall("randomBytes", length)
+    if not ok or type(out) ~= "string" or #out ~= length then
+        return false
+    end
+    return true, out
 end
 
 local function sha256(input)
@@ -91,12 +121,12 @@ local function sha512(input)
     return checkedCall("sha512", input, false)
 end
 
-local function ed25519Sign(m, sk)
-    return checkedCall("sign", m, sk)
+local function ed25519Sign(message, secret)
+    return checkedCall("sign", message, secret)
 end
 
-local function ed25519Verify(m, s, pk)
-    return checkedCall("verify", m, s, pk)
+local function ed25519Verify(message, signature, public)
+    return checkedCall("verify", message, signature, public)
 end
 
 return {
